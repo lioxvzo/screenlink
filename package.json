@@ -1,6 +1,6 @@
 {
   "name": "screenlink",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "description": "Bildschirmübertragung mit Ton zwischen zwei PCs",
   "main": "src/main.js",
   "author": "",
@@ -8,7 +8,8 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win portable"
+    "build:admin": "node native/build.js",
+    "dist": "node native/build.js && electron-builder --win portable"
   },
   "build": {
     "appId": "de.lio.screenlink",
@@ -16,6 +17,12 @@
     "files": [
       "src/**",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "native/ScreenLinkAdmin.exe",
+        "to": "ScreenLinkAdmin.exe"
+      }
     ],
     "directories": {
       "output": "dist"

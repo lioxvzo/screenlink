@@ -29,7 +29,7 @@ const el = {
   shareBtn: $('shareBtn'), stopBtn: $('stopBtn'), quality: $('quality'), mode: $('mode'),
   sendAudio: $('sendAudio'), volume: $('volume'), statsBtn: $('statsBtn'), fullscreenBtn: $('fullscreenBtn'),
   picker: $('picker'), pickerClose: $('pickerClose'), sourceGrid: $('sourceGrid'), toast: $('toast'),
-  controlBtn: $('controlBtn'), revokeBtn: $('revokeBtn'), ctrlBadge: $('ctrlBadge'),
+  controlBtn: $('controlBtn'), revokeBtn: $('revokeBtn'), adminBtn: $('adminBtn'), ctrlBadge: $('ctrlBadge'),
 };
 
 // ---------- Zustand ----------
@@ -40,6 +40,7 @@ let remoteLabel = '';
 let outCall = null;       // mein ausgehender Stream
 let inCall = null;        // eingehender Stream vom Kollegen
 let localStream = null;
+let sharedSourceId = null;
 let statsVisible = false;
 let opts = {};
 let viewerCtrl = 'off';   // ich steuere den Kollegen: 'off' | 'pending' | 'on'
@@ -251,6 +252,11 @@ function handleMessage(msg) {
     case 'control-release':
       endHostControl(false);
       break;
+    case 'admin-state':
+      log('Partner: Admin-Abfragen', msg.on ? 'frei' : 'gesperrt');
+      if (opts.selftest && opts.adminReal && msg.on) selftestAdminEscape();
+      if (viewerCtrl === 'on') toast(msg.on ? 'Du kannst jetzt auch Admin-Abfragen bestätigen.' : 'Admin-Abfragen sind nicht mehr freigegeben.', 4000);
+      break;
     case 'in':
       if (hostCtrl) window.api.controlInput(msg.e);
       if (hostCtrl && opts.selftest) selftestHostInput(msg.e);
@@ -269,6 +275,7 @@ async function onControlRequest() {
   if (res === 'granted' && outCall && conn && conn.open) {
     hostCtrl = true;
     el.revokeBtn.classList.remove('hidden');
+    el.adminBtn.classList.remove('hidden');
     send({ type: 'control-granted' });
     log('Steuerung erlaubt');
   } else {
@@ -282,6 +289,7 @@ function endHostControl(notify) {
   hostCtrl = false;
   window.api.controlEnd();
   el.revokeBtn.classList.add('hidden');
+  el.adminBtn.classList.add('hidden');
   if (notify) send({ type: 'control-revoked' });
   log('Steuerung beendet');
 }
@@ -299,15 +307,138 @@ window.api.onControlRequestUi(({ name, timeout }) => {
 });
 window.api.onControlRequestClosed(() => { clearInterval(reqTick); $('reqModal').classList.add('hidden'); });
 $('reqYes').onclick = () => window.api.answerControl(true);
+$('reqAdmin').onclick = () => window.api.answerControl('admin');
 $('reqNo').onclick = () => window.api.answerControl(false);
 
 window.api.onControlEndedLocal(() => {
   if (!hostCtrl) return;
   hostCtrl = false;
   el.revokeBtn.classList.add('hidden');
+  el.adminBtn.classList.add('hidden');
   send({ type: 'control-revoked' });
   toast('Steuerung beendet');
 });
+
+// ---------- Admin-Abfragen (UAC) auf meinem PC ----------
+let adminState = 'off';
+window.api.onAdminState((s) => {
+  const was = adminState;
+  adminState = s === 'on' || s === 'starting' ? s : 'off';
+  el.adminBtn.disabled = s === 'starting';
+  el.adminBtn.textContent = { off: 'Admin-Abfragen erlauben', starting: 'Warte auf Windows …', on: 'Admin-Abfragen sperren' }[adminState];
+  if (s === 'denied') toast('Admin-Abfragen wurden nicht freigegeben.', 4000);
+  if (s === 'failed') toast('Der Admin-Helfer konnte nicht starten. Details stehen in der Logdatei.', 6000);
+  if (hostCtrl && (adminState === 'on') !== (was === 'on')) send({ type: 'admin-state', on: adminState === 'on' });
+});
+
+// Solange Windows den geschützten Desktop zeigt, liefert die normale Aufnahme nichts. Dann ersetzt
+// eine eigene Videospur das Bild: vom Admin-Helfer oder, ohne ihn, ein Hinweistext.
+let secure = null; // { mode, canvas, ctx, track, writer, timer }
+
+const videoSender = () => outCall && outCall.peerConnection && outCall.peerConnection.getSenders().find((s) => s.track && s.track.kind === 'video');
+
+window.api.onSecureMode((mode) => {
+  if (mode === 'off') leaveSecure(); else enterSecure(mode);
+});
+
+async function enterSecure(mode) {
+  if (!outCall || !localStream) return;
+  if (!secure) {
+    const track = new MediaStreamTrackGenerator({ kind: 'video' });
+    track.contentHint = 'detail';
+    const canvas = new OffscreenCanvas(1280, 720);
+    const s = { mode: null, canvas, ctx: canvas.getContext('2d'), track, writer: track.writable.getWriter() };
+    s.timer = setInterval(() => pushSecure(s), 500); // auch ohne neue Bilder weitersenden
+    secure = s;
+    const sender = videoSender();
+    if (sender) sender.replaceTrack(track).catch((e) => log('replaceTrack', e.message));
+  }
+  secure.mode = mode;
+  if (mode === 'blocked') {
+    const { canvas, ctx } = secure;
+    canvas.width = 1280; canvas.height = 720;
+    ctx.fillStyle = '#171a21';
+    ctx.fillRect(0, 0, 1280, 720);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#e7e9ee';
+    ctx.font = '600 34px "Segoe UI"';
+    ctx.fillText('Admin-Abfrage oder Sperrbildschirm', 640, 340);
+    ctx.fillStyle = '#8b92a1';
+    ctx.font = '22px "Segoe UI"';
+    ctx.fillText('Muss direkt am PC bestätigt werden. Danach geht es hier weiter.', 640, 385);
+    pushSecure(secure);
+  }
+}
+
+function pushSecure(s) {
+  if (s.writer.desiredSize <= 0) return;
+  const f = new VideoFrame(s.canvas, { timestamp: Math.round(performance.now() * 1000) });
+  s.writer.write(f).catch(() => f.close());
+}
+
+let secureDecoding = false;
+window.api.onSecureFrame(async (jpg) => {
+  if (secureDecoding || !secure || secure.mode !== 'uac') return;
+  secureDecoding = true;
+  const s = secure;
+  try {
+    const img = await createImageBitmap(new Blob([jpg], { type: 'image/jpeg' }));
+    if (secure === s && s.mode === 'uac') {
+      if (s.canvas.width !== img.width || s.canvas.height !== img.height) { s.canvas.width = img.width; s.canvas.height = img.height; }
+      s.ctx.drawImage(img, 0, 0);
+      pushSecure(s);
+      if (!s.logged) { s.logged = true; log('Bild der Admin-Abfrage wird gesendet', img.width + 'x' + img.height); }
+    }
+    img.close();
+  } catch (e) { log('Admin-Bild', e.message); }
+  secureDecoding = false;
+});
+
+function closeSecure() {
+  const s = secure;
+  secure = null;
+  if (!s) return false;
+  clearInterval(s.timer);
+  s.writer.close().catch(() => {});
+  s.track.stop();
+  return true;
+}
+
+async function leaveSecure() {
+  if (!secure) return;
+  const sender = videoSender();
+  const call = outCall;
+  const old = localStream && localStream.getVideoTracks()[0];
+  closeSecure();
+  if (!sender || !old) return;
+  if (old.readyState === 'live') await sender.replaceTrack(old).catch((e) => log('replaceTrack', e.message));
+  // Die alte Aufnahme bleibt nach dem Desktop-Wechsel oft stehen, deshalb neu aufnehmen
+  try {
+    const fresh = await captureWithFallback(sharedSourceId, QUALITY[el.quality.value], false);
+    const track = fresh.getVideoTracks()[0];
+    if (outCall !== call || !localStream) { track.stop(); return; }
+    watchVideoTrack(track);
+    localStream.addTrack(track);
+    localStream.removeTrack(old);
+    old.onended = null;
+    if (!secure) await sender.replaceTrack(track);
+    old.stop();
+    applySenderParams();
+    log('Aufnahme nach geschütztem Desktop erneuert');
+  } catch (e) {
+    log('Neue Aufnahme fehlgeschlagen', e.name, e.message);
+    if (old.readyState !== 'live' && outCall === call && !secure) stopSharing(true);
+  }
+}
+
+// Endet die Aufnahme wegen einer Admin-Abfrage, übernimmt leaveSecure() den Neustart
+function watchVideoTrack(track) {
+  track.contentHint = el.mode.value;
+  track.onended = () => setTimeout(() => {
+    if (secure || !localStream || !localStream.getVideoTracks().includes(track)) return;
+    stopSharing(true);
+  }, 600);
+}
 
 // ---------- Fernsteuerung: ich steuere ----------
 let ctrlTimer = null;
@@ -552,8 +683,8 @@ async function startSharing(sourceId) {
   }
 
   const vTrack = localStream.getVideoTracks()[0];
-  vTrack.contentHint = el.mode.value;
-  vTrack.onended = () => stopSharing(true);
+  sharedSourceId = sourceId;
+  watchVideoTrack(vTrack);
   if (!el.sendAudio.checked) localStream.getAudioTracks().forEach((t) => { t.stop(); localStream.removeTrack(t); });
   window.api.setShareInfo({ w: vTrack.getSettings().width, h: vTrack.getSettings().height });
   log('teile', vTrack.getSettings().width + 'x' + vTrack.getSettings().height, 'audio:', localStream.getAudioTracks().length);
@@ -564,6 +695,7 @@ async function startSharing(sourceId) {
   el.stopBtn.classList.remove('hidden');
 
   outCall = peer.call(conn.peer, localStream, { sdpTransform, metadata: { name: myName() } });
+  if (sourceId.startsWith('screen:')) window.api.secureWatch(true);
   const call = outCall;
   const pc = call.peerConnection;
   const onState = () => {
@@ -647,6 +779,8 @@ async function applySenderParams() {
 
 function stopSharing(notify) {
   endHostControl(notify);
+  window.api.secureWatch(false);
+  closeSecure();
   if (notify && conn && conn.open) conn.send({ type: 'share-stop' });
   const call = outCall;
   outCall = null;
@@ -768,7 +902,18 @@ function selftestViewerControl() {
   log('SELFTEST-CTRL granted');
   setTimeout(() => sendInput({ t: 'mm', x: 0.5, y: 0.5 }), 500);
   setTimeout(() => { sendInput({ t: 'kd', c: 'ShiftLeft' }); sendInput({ t: 'ku', c: 'ShiftLeft' }); }, 1000);
-  setTimeout(() => requestControl(), 2500); // = abgeben
+  // Bilder müssen während und nach der Admin-Abfrage (B mit --admin-test) weiterlaufen
+  for (const ms of [1200, 2400, 6000, 8000]) setTimeout(async () => {
+    if (!inCall) return;
+    const st = await collectStats(inCall.peerConnection, 'inbound-rtp');
+    log('SELFTEST-FRAMES', ms, `${st.w}x${st.h}`, st.fps, 'fps, Bilder', el.remoteVideo.getVideoPlaybackQuality().totalVideoFrames);
+  }, ms);
+  setTimeout(() => requestControl(), opts.adminReal ? 100000 : 2500); // = abgeben
+}
+
+// Zuschauer: schließt eine offene Admin-Abfrage per Escape (Test mit --admin-real)
+function selftestAdminEscape() {
+  setTimeout(() => { log('SELFTEST-ESCAPE'); sendInput({ t: 'kd', c: 'Escape' }); sendInput({ t: 'ku', c: 'Escape' }); }, 8000);
 }
 
 let selftestLogged = false;
@@ -800,6 +945,7 @@ el.shareBtn.onclick = async () => {
 };
 el.stopBtn.onclick = () => stopSharing(true);
 el.controlBtn.onclick = requestControl;
+el.adminBtn.onclick = () => window.api.adminMode(adminState !== 'on');
 el.revokeBtn.onclick = () => { endHostControl(true); toast('Steuerung entzogen'); };
 el.quality.onchange = () => { store('quality', el.quality.value); applySenderParams(); };
 el.mode.onchange = () => { store('mode', el.mode.value); applySenderParams(); };

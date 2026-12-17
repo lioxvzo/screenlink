@@ -11,18 +11,15 @@
     }
     .txt { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hint { opacity: .8; font-size: 12px; }
-    button { font: inherit; border: 0; border-radius: 6px; padding: 6px 12px; background: #fff; color: #da373c; font-weight: 600; cursor: pointer; }
   </style>
 </head>
 <body>
   <div class="bar">
-    <div class="txt"><b id="who">Jemand</b> steuert deinen PC <span class="hint">· Strg+Alt+Shift+S</span></div>
-    <button id="stop">Beenden</button>
+    <div class="txt"><b id="who">Jemand</b> steuert deinen PC <span class="hint">· Beenden mit Strg+Alt+Shift+S</span></div>
   </div>
   <script>
     const name = new URLSearchParams(location.search).get('name') || 'Jemand';
     document.getElementById('who').textContent = name;
-    document.getElementById('stop').onclick = () => window.api.stopControlFromOverlay();
   </script>
 </body>
 </html>

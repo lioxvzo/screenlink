@@ -52,6 +52,7 @@
     <button id="stopBtn" class="danger hidden">Teilen beenden</button>
     <button id="controlBtn" class="hidden" title="Maus und Tastatur des Kollegen steuern">Steuerung anfragen</button>
     <button id="revokeBtn" class="danger hidden" title="Strg+Alt+Shift+S">Steuerung entziehen</button>
+    <button id="adminBtn" class="hidden" title="Der Partner kann dann auch Windows-Admin-Abfragen sehen und bestätigen">Admin-Abfragen erlauben</button>
 
     <label class="field">Qualität
       <select id="quality">
@@ -98,9 +99,11 @@
     <div class="modal-card req-card">
       <h2><span id="reqName">Jemand</span> möchte deinen PC steuern</h2>
       <p class="req-text">Dann können Maus und Tastatur auf dem geteilten Bildschirm benutzt werden.
-        Beenden jederzeit über den roten Balken oben oder Strg+Alt+Shift+S.</p>
+        Beenden jederzeit mit Strg+Alt+Shift+S oder über das rote Symbol unten rechts.
+        Mit Admin-Abfragen kann auch Software installiert werden. Windows fragt dafür einmal nach.</p>
       <div class="req-row">
         <button id="reqYes" class="primary req-yes">Erlauben</button>
+        <button id="reqAdmin">Mit Admin-Abfragen</button>
         <button id="reqNo">Ablehnen</button>
         <span id="reqTimer" class="req-timer"></span>
       </div>

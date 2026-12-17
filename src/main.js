@@ -1,9 +1,13 @@
-const { app, BrowserWindow, ipcMain, desktopCapturer, session, screen, globalShortcut, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, desktopCapturer, session, screen, globalShortcut, Notification, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 
 let input = null;
+let admin = null;
 try {
-  if (process.platform === 'win32') input = require('./input');
+  if (process.platform === 'win32') {
+    input = require('./input');
+    admin = require('./admin');
+  }
 } catch (e) {
   console.error('Eingabemodul nicht verfügbar', e);
 }
@@ -34,6 +38,8 @@ const launchOptions = {
   autoShare: process.argv.includes('--auto-share'),
   autoControl: process.argv.includes('--auto-control'),
   selftest: process.argv.includes('--selftest'),
+  adminTest: process.argv.includes('--admin-test'),
+  adminReal: process.argv.includes('--admin-real'),
   captureMode: argValue('capture'),
   version: app.getVersion(),
 };
@@ -108,7 +114,7 @@ function createWindow() {
     },
   });
   win.loadFile(path.join(__dirname, 'index.html'));
-  win.on('closed', () => { endControl('closed'); win = null; });
+  win.on('closed', () => { stopSecureWatch(); endControl('closed'); win = null; });
 }
 
 // ---------- Fernsteuerung (Seite, die geteilt wird) ----------
@@ -138,6 +144,8 @@ function displayForSource(src) {
 
 // ---------- Anfrage-Fenster (immer im Vordergrund, nicht im Stream sichtbar) ----------
 let requestWin = null;
+let overlayTimer = null;
+let tray = null;
 let requestResolve = null;
 
 let requestTimer = null;
@@ -166,7 +174,7 @@ function askViaWindow(name, display, timeoutSec) {
 
     // 2) Eigenes Anfrage-Fenster (undurchsichtig, sofort sichtbar – kein Warten auf ready-to-show)
     try {
-      const w = 460, h = 180;
+      const w = 520, h = 210;
       const b = display.workArea;
       requestWin = new BrowserWindow({
         x: Math.round(b.x + (b.width - w) / 2),
@@ -222,6 +230,7 @@ function closeRequestWindow(answer) {
   if (r) r(answer);
 }
 
+// Kurzer Hinweis beim Start: klickdurchlässig und nach ein paar Sekunden wieder weg
 function showOverlay(display, name) {
   hideOverlay();
   const w = 520, h = 44;
@@ -245,18 +254,106 @@ function showOverlay(display, name) {
   overlay.setAlwaysOnTop(true, 'screen-saver');
   overlay.setContentProtection(true); // nicht im Stream sichtbar
   overlay.loadFile(path.join(__dirname, 'overlay.html'), { query: { name } });
+  overlay.setIgnoreMouseEvents(true);
   overlay.once('ready-to-show', () => overlay && overlay.showInactive());
+  overlayTimer = setTimeout(hideOverlay, 4000);
 }
 
 function hideOverlay() {
+  clearTimeout(overlayTimer);
   if (overlay && !overlay.isDestroyed()) overlay.destroy();
   overlay = null;
 }
 
+// Symbol im Infobereich, solange jemand steuert
+function showTray(name) {
+  hideTray();
+  const size = 16;
+  const px = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    if ((x - 7.5) ** 2 + (y - 7.5) ** 2 > 49) continue;
+    px.set([0x3c, 0x37, 0xda, 0xff], (y * size + x) * 4); // BGRA: rot
+  }
+  try {
+    tray = new Tray(nativeImage.createFromBitmap(px, { width: size, height: size }));
+    tray.setToolTip(`ScreenLink: ${name} steuert deinen PC`);
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: `${name} steuert deinen PC`, enabled: false },
+      { label: 'Steuerung beenden (Strg+Alt+Shift+S)', click: () => endControl('tray') },
+    ]));
+    tray.on('click', () => { if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); } });
+  } catch (e) { console.error('Infobereich', e); }
+}
+
+function hideTray() {
+  if (tray) tray.destroy();
+  tray = null;
+}
+
+// ---------- Geschützter Desktop (Admin-Abfragen) ----------
+// Ohne Admin-Helfer lässt sich nur erkennen, DASS er gerade gezeigt wird.
+let secureTimer = null;
+let secureMode = 'off'; // 'off' | 'uac' (Bild kommt vom Helfer) | 'blocked'
+
+function setSecureMode(mode) {
+  if (mode === secureMode) return;
+  secureMode = mode;
+  console.log(`[${profile || 'main'}] Geschützter Desktop: ${mode}`);
+  if (win && !win.isDestroyed()) win.webContents.send('secure-mode', mode);
+}
+
+function checkSecure() {
+  if (admin && admin.ready) return setSecureMode({ normal: 'off', uac: 'uac' }[admin.state] || 'blocked');
+  setSecureMode(input && input.isSecureDesktop() ? 'blocked' : 'off');
+}
+
+function startSecureWatch() {
+  stopSecureWatch();
+  if (input) secureTimer = setInterval(checkSecure, 200);
+}
+
+function stopSecureWatch() {
+  clearInterval(secureTimer);
+  secureTimer = null;
+  secureMode = 'off';
+}
+
+function sendAdminState(state) {
+  if (win && !win.isDestroyed()) win.webContents.send('admin-state', state);
+}
+
+// Nur während einer laufenden Steuerung; Windows fragt dabei einmal am geteilten PC nach.
+async function startAdmin() {
+  if (!admin || !control.active) return;
+  if (admin.ready) return sendAdminState('on');
+  releaseAll();
+  sendAdminState('starting');
+  const r = await admin.start(launchOptions.selftest && launchOptions.adminTest);
+  console.log(`[${profile || 'main'}] Admin-Helfer: ${r}`);
+  if (r === 'ok' && !control.active) return admin.stop();
+  if (r === 'ok') { releaseAll(); return; }
+  sendAdminState(control.active ? r : 'off');
+}
+
+if (admin) {
+  admin.on('ready', () => sendAdminState('on'));
+  admin.on('state', checkSecure);
+  admin.on('frame', (jpg) => {
+    if (launchOptions.selftest) fs.writeFile(path.join(app.getPath('userData'), 'admin-frame.jpg'), jpg, () => {});
+    if (secureTimer && secureMode === 'uac' && win && !win.isDestroyed()) win.webContents.send('secure-frame', jpg);
+  });
+  admin.on('stop-hotkey', () => endControl('shortcut'));
+  admin.on('closed', () => {
+    console.log(`[${profile || 'main'}] Admin-Helfer beendet`);
+    sendAdminState('off');
+  });
+}
+
 function releaseAll() {
   if (!input) return;
-  for (const code of control.keys) { try { input.sendKey(code, true); } catch {} }
-  for (const b of control.buttons) { try { input.mouseButton(b, true); } catch {} }
+  const out = admin && admin.ready ? admin : input;
+  for (const code of control.keys) { try { out.sendKey(code, true); } catch {} }
+  for (const b of control.buttons) { try { out.mouseButton(b, true); } catch {} }
   control.keys.clear();
   control.buttons.clear();
 }
@@ -267,10 +364,11 @@ function startControl(name) {
   control.display = displayForSource(sharedSource);
   try { globalShortcut.register(STOP_SHORTCUT, () => endControl('shortcut')); } catch {}
   showOverlay(control.display || screen.getPrimaryDisplay(), name);
+  showTray(name);
   console.log(`[${profile || 'main'}] Steuerung aktiv für ${name}, Display ${control.display && control.display.id}`);
 }
 
-// reason: 'shortcut' | 'overlay' → lokal beendet, Renderer informieren
+// reason: 'shortcut' | 'tray' → lokal beendet, Renderer informieren
 function endControl(reason) {
   if (!control.active) return;
   releaseAll();
@@ -278,8 +376,10 @@ function endControl(reason) {
   control.display = null;
   try { globalShortcut.unregister(STOP_SHORTCUT); } catch {}
   hideOverlay();
+  hideTray();
+  if (admin) admin.stop();
   console.log(`[${profile || 'main'}] Steuerung beendet (${reason})`);
-  if ((reason === 'shortcut' || reason === 'overlay') && win && !win.isDestroyed()) {
+  if ((reason === 'shortcut' || reason === 'tray') && win && !win.isDestroyed()) {
     win.webContents.send('control-ended-local');
   }
 }
@@ -287,6 +387,7 @@ function endControl(reason) {
 function handleInput(e) {
   if (!control.active || !input || !e || typeof e !== 'object') return;
   const d = control.display;
+  const out = admin && admin.ready ? admin : input;
   switch (e.t) {
     case 'mm': {
       if (!d) return;
@@ -295,7 +396,7 @@ function handleInput(e) {
       if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
       const dip = { x: d.bounds.x + nx * (d.bounds.width - 1), y: d.bounds.y + ny * (d.bounds.height - 1) };
       const p = screen.dipToScreenPoint ? screen.dipToScreenPoint(dip) : dip;
-      const ok = input.moveTo(p.x, p.y);
+      const ok = out.moveTo(p.x, p.y, nx, ny);
       if (launchOptions.selftest) console.log(`[${profile}] moveTo ${Math.round(p.x)},${Math.round(p.y)} -> ${ok} jetzt ${JSON.stringify(input.cursorPos())}`);
       break;
     }
@@ -304,13 +405,13 @@ function handleInput(e) {
       const b = Number(e.b);
       if (!(b >= 0 && b <= 4)) return;
       if (e.t === 'md') control.buttons.add(b); else control.buttons.delete(b);
-      input.mouseButton(b, e.t === 'mu');
+      out.mouseButton(b, e.t === 'mu');
       break;
     }
     case 'wh': {
       const dy = Math.max(-2400, Math.min(2400, Number(e.dy) || 0));
       const dx = Math.max(-2400, Math.min(2400, Number(e.dx) || 0));
-      input.wheel(dy, dx);
+      out.wheel(dy, dx);
       break;
     }
     case 'kd':
@@ -318,7 +419,7 @@ function handleInput(e) {
       const code = String(e.c || '');
       if (!input.hasKey(code)) return;
       if (e.t === 'kd') control.keys.add(code); else control.keys.delete(code);
-      input.sendKey(code, e.t === 'ku');
+      out.sendKey(code, e.t === 'ku');
       break;
     }
     case 'rel':
@@ -403,33 +504,36 @@ app.whenReady().then(() => {
     if (!sharedSource || !sharedSource.id.startsWith('screen:')) return 'window';
     if (control.active) return 'granted';
     const realAsk = process.argv.includes('--real-ask');
-    if (launchOptions.selftest && launchOptions.autoShare && !realAsk) { startControl(name); return 'granted'; }
+    if (launchOptions.selftest && launchOptions.autoShare && !realAsk) { startControl(name); if (launchOptions.adminTest || launchOptions.adminReal) startAdmin(); return 'granted'; }
 
     const display = displayForSource(sharedSource) || screen.getPrimaryDisplay();
     if (win) win.flashFrame(true);
-    const ok = await askViaWindow(name, display, 60);
+    const answer = await askViaWindow(name, display, 60);
+    const ok = !!answer;
     if (win) win.flashFrame(false);
     console.log(`${tag} Antwort auf Steuerungsanfrage: ${ok ? 'erlaubt' : 'abgelehnt/abgelaufen'}`);
     if (!ok) return 'denied';
     if (!sharedSource || !sharedSource.id.startsWith('screen:')) return 'window';
     startControl(name);
+    if (answer === 'admin') startAdmin();
     return 'granted';
   });
 
-  ipcMain.on('control-answer', (e, ok) => {
+  ipcMain.on('control-answer', (e, answer) => {
     if (!requestResolve) return;
     const fromRequest = requestWin && !requestWin.isDestroyed() && e.sender === requestWin.webContents;
     const fromMain = win && !win.isDestroyed() && e.sender === win.webContents;
     if (fromRequest || fromMain) {
       console.log(`[${profile || 'main'}] Antwort kam über ${fromRequest ? 'Anfrage-Fenster' : 'Banner im Hauptfenster'}`);
-      closeRequestWindow(!!ok);
+      closeRequestWindow(answer === 'admin' ? 'admin' : !!answer);
     }
   });
   ipcMain.on('share-info', (_e, info) => {
     if (info && info.w > 0 && info.h > 0) shareSize = { w: Number(info.w), h: Number(info.h) };
   });
   ipcMain.on('control-end', () => { closeRequestWindow(false); endControl('renderer'); });
-  ipcMain.on('control-stop-local', () => endControl('overlay'));
+  ipcMain.on('secure-watch', (_e, on) => { if (on) startSecureWatch(); else stopSecureWatch(); });
+  ipcMain.on('admin-mode', (_e, on) => { if (on) startAdmin(); else if (admin) admin.stop(); });
   ipcMain.on('control-input', (_e, ev) => {
     try { handleInput(ev); } catch (err) { console.error('input', err); }
   });

@@ -60,13 +60,20 @@ function sendMouse(dwFlags, mouseData = 0) {
   return SendInput(1, { type: INPUT_MOUSE, u: { mi: { dx: 0, dy: 0, mouseData: mouseData >>> 0, dwFlags, time: 0, dwExtraInfo: 0 } } }, INPUT_SIZE);
 }
 
-function sendKey(code, up) {
+// [Scancode, Flags] für SendInput
+function keyParams(code, up) {
   const s = SCAN[code];
-  if (!s) return 0;
+  if (!s) return null;
   let flags = KEYEVENTF_SCANCODE;
   if (s[1]) flags |= KEYEVENTF_EXTENDEDKEY;
   if (up) flags |= KEYEVENTF_KEYUP;
-  return SendInput(1, { type: INPUT_KEYBOARD, u: { ki: { wVk: 0, wScan: s[0], dwFlags: flags, time: 0, dwExtraInfo: 0 } } }, INPUT_SIZE);
+  return [s[0], flags];
+}
+
+function sendKey(code, up) {
+  const p = keyParams(code, up);
+  if (!p) return 0;
+  return SendInput(1, { type: INPUT_KEYBOARD, u: { ki: { wVk: 0, wScan: p[0], dwFlags: p[1], time: 0, dwExtraInfo: 0 } } }, INPUT_SIZE);
 }
 
 const BUTTON_FLAGS = {
@@ -77,10 +84,25 @@ const BUTTON_FLAGS = {
   4: [MOUSE.XDOWN, MOUSE.XUP, 2],
 };
 
-function mouseButton(button, up) {
+function buttonParams(button, up) {
   const f = BUTTON_FLAGS[button];
-  if (!f) return 0;
-  return sendMouse(up ? f[1] : f[0], f[2]);
+  return f ? [up ? f[1] : f[0], f[2]] : null;
+}
+
+function mouseButton(button, up) {
+  const p = buttonParams(button, up);
+  return p ? sendMouse(p[0], p[1]) : 0;
+}
+
+const OpenInputDesktop = user32.func('void * __stdcall OpenInputDesktop(uint32 dwFlags, int fInherit, uint32 dwDesiredAccess)');
+const CloseDesktop = user32.func('int __stdcall CloseDesktop(void *hDesktop)');
+
+// true, solange Windows den geschützten Desktop zeigt (Admin-Abfrage, Sperrbildschirm, Strg+Alt+Entf)
+function isSecureDesktop() {
+  const h = OpenInputDesktop(0, 0, 0x0001);
+  if (!h) return true;
+  CloseDesktop(h);
+  return false;
 }
 
 const GetSystemMetrics = user32.func('int __stdcall GetSystemMetrics(int nIndex)');
@@ -111,4 +133,7 @@ function cursorPos() {
   return p;
 }
 
-module.exports = { moveTo, mouseButton, wheel, sendKey, cursorPos, hasKey: (c) => !!SCAN[c] };
+module.exports = {
+  moveTo, mouseButton, wheel, sendKey, cursorPos, hasKey: (c) => !!SCAN[c],
+  keyParams, buttonParams, isSecureDesktop, WHEEL: MOUSE.WHEEL, HWHEEL: MOUSE.HWHEEL,
+};
